@@ -36,19 +36,14 @@ body {
   max-width: 600px;
   min-height: 100px;
   padding: 16px;
-
   border: 1px solid #dddddd;
   border-radius: 8px;
-
   background: white;
-
   white-space: pre-wrap;
   overflow-wrap: break-word;
-
   user-select: none;
   -webkit-user-select: none;
 }
-
 </style>
 </head>
 
@@ -57,6 +52,11 @@ body {
 <div id="content"></div>
 
 <script>
+
+// ======================================
+// SUPABASE CONFIG
+// ======================================
+
 const SUPABASE_URL =
 "https://zbbngqjmpaziwhmvisug.supabase.co";
 
@@ -64,6 +64,26 @@ const SUPABASE_KEY =
 "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InpiYm5ncWptcGF6aXdobXZpc3VnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTUzNjAzMzgsImV4cCI6MjExMDkzNjMzOH0.QNFJr6TzcDjvhEQTP12ekek98yioGFavR21dUdNSIek";
 
 const contentBox = document.getElementById("content");
+
+// ======================================
+// READING VARIABLES
+// ======================================
+
+let sessionId = null;
+
+let accumulatedTime = 0;
+let activeStartTime = null;
+
+let lastSentSeconds = 0;
+
+let timer = null;
+
+let contentLoaded = false;
+let sending = false;
+
+// ======================================
+// PREVENT COPY / SELECTION
+// ======================================
 
 document.addEventListener("contextmenu", e => {
   e.preventDefault();
@@ -79,14 +99,22 @@ document.addEventListener("contextmenu", e => {
 document.addEventListener("keydown", e => {
   if (
     (e.ctrlKey || e.metaKey) &&
-    ["c", "x", "v", "s", "p", "a", "u"].includes(e.key.toLowerCase())
+    ["c", "x", "v", "s", "p", "a", "u"].includes(
+      e.key.toLowerCase()
+    )
   ) {
     e.preventDefault();
   }
 });
 
+// ======================================
+// LOAD CONTENT FROM SUPABASE
+// ======================================
+
 async function loadContent() {
+
   try {
+
     const response = await fetch(
       SUPABASE_URL + "/rest/v1/rpc/claim_one_time_content",
       {
@@ -101,20 +129,257 @@ async function loadContent() {
       }
     );
 
-    if (!response.ok) return;
+    if (!response.ok) {
+      console.error("Content loading failed");
+      return;
+    }
 
     const data = await response.json();
 
     if (data && data.success === true) {
+
       contentBox.textContent = data.content;
+
+      contentLoaded = true;
+
+      startReadingTracking();
+
     }
 
   } catch (error) {
+
+    console.error("Loading error:", error);
+
     contentBox.textContent = "";
+
   }
+
 }
 
+// ======================================
+// START READING TIMER
+// ======================================
+
+function startReadingTracking() {
+
+  sessionId = crypto.randomUUID();
+
+  accumulatedTime = 0;
+  lastSentSeconds = 0;
+
+  if (!document.hidden) {
+    activeStartTime = performance.now();
+  }
+
+  timer = setInterval(() => {
+
+    const seconds = getReadingSeconds();
+
+    // First signal after 10 seconds
+    // Next updates every 5 seconds
+
+    if (
+      seconds >= 10 &&
+      seconds - lastSentSeconds >= 5
+    ) {
+
+      sendReadingDetails();
+
+    }
+
+  }, 1000);
+
+}
+
+// ======================================
+// CALCULATE READING SECONDS
+// ======================================
+
+function getReadingSeconds() {
+
+  let total = accumulatedTime;
+
+  if (activeStartTime !== null) {
+
+    total += performance.now() - activeStartTime;
+
+  }
+
+  return Math.floor(total / 1000);
+
+}
+
+// ======================================
+// SEND DETAILS TO SUPABASE
+// ======================================
+
+async function sendReadingDetails(useBeacon = false) {
+
+  if (!contentLoaded || !sessionId || sending) {
+    return;
+  }
+
+  const seconds = getReadingSeconds();
+
+  // Do not send before 10 seconds
+
+  if (seconds < 10) {
+    return;
+  }
+
+  if (seconds <= lastSentSeconds) {
+    return;
+  }
+
+  lastSentSeconds = seconds;
+
+  const payload = JSON.stringify({
+    p_session_id: sessionId,
+    p_read_seconds: seconds
+  });
+
+  const endpoint =
+    SUPABASE_URL + "/rest/v1/rpc/log_content_read";
+
+  const headers = {
+    "apikey": SUPABASE_KEY,
+    "Authorization": "Bearer " + SUPABASE_KEY,
+    "Content-Type": "application/json"
+  };
+
+  // Use sendBeacon for page closing
+
+  if (useBeacon) {
+
+    const blob = new Blob(
+      [payload],
+      { type: "application/json" }
+    );
+
+    const queued = navigator.sendBeacon(
+      endpoint + "?apikey=" + encodeURIComponent(SUPABASE_KEY),
+      blob
+    );
+
+    if (queued) {
+      return;
+    }
+
+    // Fallback if beacon cannot be queued
+
+    fetch(endpoint, {
+      method: "POST",
+      headers,
+      body: payload,
+      keepalive: true
+    }).catch(error => {
+      console.error("Final save failed:", error);
+    });
+
+    return;
+  }
+
+  sending = true;
+
+  try {
+
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers,
+      body: payload,
+      keepalive: true
+    });
+
+    if (!response.ok) {
+
+      lastSentSeconds = Math.min(
+        lastSentSeconds,
+        seconds - 5
+      );
+
+      console.error("Supabase save failed");
+
+    }
+
+  } catch (error) {
+
+    lastSentSeconds = Math.min(
+      lastSentSeconds,
+      seconds - 5
+    );
+
+    console.error("Reading save error:", error);
+
+  } finally {
+
+    sending = false;
+
+  }
+
+}
+
+// ======================================
+// TAB HIDDEN / VISIBLE
+// ======================================
+
+document.addEventListener("visibilitychange", () => {
+
+  if (!contentLoaded) return;
+
+  if (document.hidden) {
+
+    if (activeStartTime !== null) {
+
+      accumulatedTime +=
+        performance.now() - activeStartTime;
+
+      activeStartTime = null;
+
+    }
+
+    sendReadingDetails();
+
+  } else {
+
+    if (activeStartTime === null) {
+
+      activeStartTime = performance.now();
+
+    }
+
+  }
+
+});
+
+// ======================================
+// PAGE CLOSE / REFRESH
+// ======================================
+
+window.addEventListener("pagehide", () => {
+
+  if (!contentLoaded) return;
+
+  if (activeStartTime !== null) {
+
+    accumulatedTime +=
+      performance.now() - activeStartTime;
+
+    activeStartTime = null;
+
+  }
+
+  clearInterval(timer);
+
+  sendReadingDetails(true);
+
+});
+
+// ======================================
+// INITIALIZE
+// ======================================
+
 loadContent();
+
 </script>
 
 </body>
